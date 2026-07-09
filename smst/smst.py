@@ -5,7 +5,7 @@ with Student-t Adaptive Stopping and Round-Robin Fair Growth
 Reference
 ---------
 Layeb, A. (2025). Sequential MST Forest Clustering with Student-t Adaptive
-Stopping and Round-Robin Fair Growth. Submitted to Information Sciences.
+Stopping and Round-Robin Fair Growth. Submitted to  springer journal
 
 GitHub : https://github.com/Layebuniv/SequentialMSTclustering
 Author : Abdesslem Layeb, University of Constantine 2, Algeria
