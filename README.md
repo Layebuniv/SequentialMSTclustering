@@ -196,7 +196,7 @@ If you use SMST or the baseline implementations in your research, please cite:
   author  = {Layeb, Abdesslem},
   title   = {Sequential {MST} Forest Clustering with {Student-$t$} Adaptive
              Stopping and {Round-Robin} Fair Growth},
-  journal = {Information Sciences},
+  journal = {journal springer},
   year    = {2025},
   note    = {Under review}
 }
