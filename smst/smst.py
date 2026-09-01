@@ -24,6 +24,11 @@ warnings.filterwarnings("ignore")
 
 __all__ = ["SMST"]
 
+# Internal constant — spread exponent for Dense-Farthest seed selection
+# (§3.5 of the paper). Previously exposed as the public `eta` parameter;
+# ablation showed no sensitivity in [1.0, 2.0], so it is now fixed.
+_ETA = 1.5
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Section 1 — k-NN density utility
@@ -76,7 +81,7 @@ class _SeedSelector:
     }
 
     def __init__(self, strategy: str, n_clusters: int,
-                 k_neighbors: int = 15, eta: float = 1.5,
+                 k_neighbors: int = 15,
                  random_state: int = 42):
         if strategy not in self.STRATEGIES:
             raise ValueError(
@@ -86,7 +91,6 @@ class _SeedSelector:
         self.strategy     = strategy
         self.n_clusters   = n_clusters
         self.k_neighbors  = k_neighbors
-        self.eta          = eta          # spread exponent in dense_farthest
         self.random_state = random_state
 
     def select(self, X: np.ndarray) -> list:
@@ -107,7 +111,7 @@ class _SeedSelector:
     # ── Dense-Farthest (Algorithm 3 of the paper) ─────────────────────────
     def _dense_farthest(self, X: np.ndarray, rho: np.ndarray) -> list:
         """
-        Greedy seed selection maximising score(x) = ρ(x) · (min_{s∈S} d(x,s))^η.
+        Greedy seed selection maximising score(x) = ρ(x) · (min_{s∈S} d(x,s))^_ETA.
         First seed is the globally densest point.
         """
         seeds = [int(np.argmax(rho))]
@@ -115,7 +119,7 @@ class _SeedSelector:
             dists = np.min(
                 [np.linalg.norm(X - X[s], axis=1) for s in seeds], axis=0
             )
-            score = rho * (dists ** self.eta)
+            score = rho * (dists ** _ETA)
             score[seeds] = -np.inf
             seeds.append(int(np.argmax(score)))
         return seeds
@@ -229,22 +233,24 @@ class SMST(BaseEstimator, ClusterMixin):
     k_neighbors : int
         Number of neighbours for density estimation in seed selection.
         Default: 15.
-    eta : float
-        Spread exponent in Dense-Farthest seed selection (§3.5).
-        Default: 1.5.
     assign_remaining : bool
-        If True, run the orphan-assignment post-pass to absorb borderline
-        unassigned points.  Default: False (enables native noise detection).
-    leniency : float
-        Orphan acceptance radius = stopping_dist[c] × leniency.
-        Active only when assign_remaining=True.  Default: 1.5.
-    noise_percentile : float
-        Density gate for orphan pass: points sparser than this percentile
-        of d_avg are kept as noise.  Default: 90.
+        Phase 3 of Algorithm 1. If True, every point still in U when the
+        Round-Robin loop exits is assigned to arg min_k Dk(x) using the
+        frontier distances already maintained during growth — no distance
+        recomputation, and no points remain unlabelled. If False, U is
+        labelled -1 (noise).  Default: False (native noise detection).
     random_state : int
         Random seed.  Default: 42.
     verbose : bool
         Print per-round diagnostics.  Default: False.
+
+    Notes
+    -----
+    The Dense-Farthest spread exponent (η in §3.5) is fixed internally
+    (`_ETA = 1.5`) rather than exposed as a constructor argument: ablation
+    over [1.0, 2.0] showed no meaningful sensitivity in clustering quality,
+    so it was retired from the public API to keep the parameter surface
+    aligned with what actually matters statistically.
 
     Attributes
     ----------
@@ -277,10 +283,7 @@ class SMST(BaseEstimator, ClusterMixin):
         alpha:            float = 0.01,
         min_pts:          int   = 2,
         k_neighbors:      int   = 15,
-        eta:              float = 1.5,
         assign_remaining: bool  = False,
-        leniency:         float = 1.5,
-        noise_percentile: float = 90.0,
         random_state:     int   = 42,
         verbose:          bool  = False,
     ):
@@ -296,10 +299,7 @@ class SMST(BaseEstimator, ClusterMixin):
         self.alpha            = alpha
         self.min_pts          = min_pts
         self.k_neighbors      = k_neighbors
-        self.eta              = eta
         self.assign_remaining = assign_remaining
-        self.leniency         = leniency
-        self.noise_percentile = noise_percentile
         self.random_state     = random_state
         self.verbose          = verbose
 
@@ -356,6 +356,9 @@ class SMST(BaseEstimator, ClusterMixin):
         labels        : ndarray (n,)
         base_dists    : dict {cluster_id: list[float]}
         stopping_dist : dict {cluster_id: float}
+        frontier      : dict {cluster_id: ndarray (n,)} — Dk(x) at loop exit,
+                        reused as-is by Phase 3 (assign_remaining) with no
+                        further distance computation.
         """
         K = self.n_clusters
         labels = np.full(n, -1, dtype=int)
@@ -428,48 +431,29 @@ class SMST(BaseEstimator, ClusterMixin):
                     else float(np.median(D))
                 )
 
-        return labels, base_dists, stopping_dist
+        return labels, base_dists, stopping_dist, frontier
 
-    # ── Optional orphan-assignment post-pass ──────────────────────────────────
+    # ── Phase 3: assign remaining points (Algorithm 1, lines 31-38) ───────────
 
-    def _assign_orphans(self, X, labels, D, base_dists, stopping_dist):
+    def _assign_remaining_points(self, labels, frontier):
         """
-        Two-stage orphan absorption (active when assign_remaining=True).
+        ℓ(x) ← argmin_k Dk(x) for every x still unassigned when the
+        Round-Robin loop exits.
 
-        Stage 1 — density gate: discard points sparser than the
-                   noise_percentile of all d_avg values.
-        Stage 2 — per-cluster acceptance radius:
-                   accept if dist_to_cluster ≤ stopping_dist[c] × leniency.
+        `frontier[c]` already holds the final Dk(·) array maintained
+        during growth, so this is a single O(|U|·K) argmin with zero
+        additional distance computation — no re-derivation from the
+        pairwise matrix, no auxiliary density gate or acceptance radius.
+        Every point in U is absorbed; no noise remains.
         """
         orphans = np.where(labels == -1)[0]
         if len(orphans) == 0:
             return labels
 
-        _, d_avg = _knn_density(X, self.k_neighbors)
-        cutoff = np.percentile(d_avg, self.noise_percentile)
-        dense_mask = d_avg[orphans] <= cutoff
-
-        active_c = [c for c in range(self.n_clusters) if np.any(labels == c)]
-
-        for i, oidx in enumerate(orphans):
-            if not dense_mask[i]:
-                continue   # remains noise
-
-            # Find nearest active cluster
-            nearest_c, nearest_d = None, np.inf
-            for c in active_c:
-                members = np.where(labels == c)[0]
-                d = float(D[oidx, members].min())
-                if d < nearest_d:
-                    nearest_d, nearest_c = d, c
-
-            if nearest_c is None:
-                continue
-
-            radius = stopping_dist[nearest_c] * self.leniency
-            if nearest_d <= radius:
-                labels[oidx] = nearest_c
-
+        frontier_stack = np.vstack(
+            [frontier[c] for c in range(self.n_clusters)]
+        )  # shape (K, n)
+        labels[orphans] = np.argmin(frontier_stack[:, orphans], axis=0)
         return labels
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -504,7 +488,6 @@ class SMST(BaseEstimator, ClusterMixin):
             strategy=self.seed_strategy,
             n_clusters=self.n_clusters,
             k_neighbors=self.k_neighbors,
-            eta=self.eta,
             random_state=self.random_state,
         )
         seed_indices = selector.select(X)
@@ -527,17 +510,15 @@ class SMST(BaseEstimator, ClusterMixin):
                       f"[strategy='{self.seed_strategy}']")
 
         # 2. Round-Robin growth (Algorithms 1 & 2)
-        labels, base_dists, stopping_dist = self._grow_roundrobin(
+        labels, base_dists, stopping_dist, frontier = self._grow_roundrobin(
             self.roots_, unassigned, D, n
         )
         self.base_dists_    = base_dists
         self.stopping_dist_ = stopping_dist
 
-        # 3. Optional orphan pass
+        # 3. Phase 3 — assign remaining points, or leave as noise
         if self.assign_remaining:
-            labels = self._assign_orphans(
-                X, labels, D, base_dists, stopping_dist
-            )
+            labels = self._assign_remaining_points(labels, frontier)
 
         self.labels_ = labels
         return self
